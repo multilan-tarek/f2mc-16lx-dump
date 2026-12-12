@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Read MB90F497G internal flash over the UART1 BiROM bootstrap loader.
-
-CLI and folder conventions follow st10f269_dump.py. The default is all 64 KiB;
---range selects regions, concatenated in the requested order as raw binary.
-The RAM loader only reads flash. Default: 4 MHz crystal, 4800 baud, 8N1.
-Experimental: offline verified, not yet tested on a physical MB90F497G.
-"""
+"""Read MB90F497G flash via UART1 BiROM and save a raw binary dump."""
 
 from __future__ import annotations
 
@@ -25,6 +19,8 @@ DOWNLOAD_LIMIT = 512
 FLASH_BASE = 0xFF0000
 FLASH_LIMIT = 0x1000000
 DEFAULT_BAUD = 4800
+DEFAULT_CRYSTAL = 4.0
+CRYSTAL_BAUD = {4.0: 4800, 8.0: 9600, 16.0: 19200}
 DEFAULT_MAGIC_TIMEOUT = 10.0
 SODR1 = 0x28
 SSR1 = 0x29
@@ -77,6 +73,7 @@ class FlashLayout:
 
 
 DEFAULT_LAYOUT = FlashLayout((FlashRange(FLASH_BASE, 0x10000),))
+LOADER_FILENAME = "mb90f497g_loader.bin"
 
 
 def parse_integer(value: str) -> int:
@@ -194,7 +191,6 @@ class Builder:
             "; RP=0: RW0 pointer, RW1 count, RW2 sum16, R6 passes, R7 byte.",
             "; Bank FF contains BiROM; FMCS bit 3 selects the flash alias in FE.",
             "; Flash WE remains zero. No stack or interrupts are used.",
-            "; Experimental: not verified on physical hardware.",
             "", f"        org 0x{self.base:04X}", "",
         ]
         return "\n".join(header + self.lines) + "\n"
@@ -303,7 +299,7 @@ def build_artifacts(
     loader = build_loader(mode, layout, passes)
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "loader.bin").write_bytes(loader)
+        (out_dir / LOADER_FILENAME).write_bytes(loader)
     return loader
 
 
@@ -402,12 +398,14 @@ def download_packet(loader: bytes) -> bytes:
 
 
 def upload_loader(ser, loader: bytes, timeout: float) -> None:
-    print(f"RAM loader upload: 0/{len(loader)} bytes", end="", flush=True)
+    print(f"RAM loader upload: sending {len(loader)} bytes...", flush=True)
     write_exact(ser, download_packet(loader))
+    print(f"RAM loader upload: {len(loader)}/{len(loader)} bytes sent; waiting for ACK 01...",
+          flush=True)
     ack = read_exact(ser, 1, timeout, "RAM download acknowledge")
     if ack != b"\x01":
         raise RuntimeError(f"expected download ACK 01, got {ack.hex()}")
-    print(f"\rRAM loader upload: {len(loader)}/{len(loader)} bytes, ACK 01")
+    print("RAM download ACK 01 received.")
     write_exact(ser, b"\x40\x00\x00\x00\x00")
 
 
@@ -479,6 +477,7 @@ def read_dump_pass(
 
 def run_dump(args: argparse.Namespace, loader: bytes, layout: FlashLayout) -> None:
     print(f"Port: {args.port} @ {args.baud} 8N1")
+    print(f"Crystal: {args.crystal:g} MHz; bootstrap and loader use the same baud rate.")
     if not args.probe:
         print(f"RAM loader: {len(loader)} bytes at 0x{RAM_BASE:04X}")
     with open_serial(args.port, args.baud, args.dtr, args.rts, args.timeout) as ser:
@@ -533,7 +532,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  %(prog)s -p /dev/ttyUSB0 -o flash.bin
+  %(prog)s -p /dev/ttyUSB0 --crystal 4 -o flash.bin
   %(prog)s -p COM3 -b 4800 -o flash.bin
   %(prog)s -p /dev/ttyUSB0 --range 0xFFC000:0x4000 -o top.bin
   %(prog)s -p /dev/ttyUSB0 --range 0xFFFF00:0x100 --range 0xFF0000:0x100
@@ -545,6 +544,8 @@ START:SIZE accepts decimal or 0x-prefixed hex CPU addresses and byte counts.
 Valid flash: 0xFF0000..0xFFFFFF. Repeat --range to concatenate regions.
 This loader targets MB90F497G; other F2MC-16LX derivatives are not implied.
 BiROM baud rate: 4800 at 4 MHz, 9600 at 8 MHz, 19200 at 16 MHz crystal.
+--crystal defaults to 4 MHz and selects the baud rate unless -b overrides it.
+The loader inherits UART1/clock settings from BiROM; -b does not reprogram the MCU.
 FTDI TXD -> P40/SIN1; FTDI RXD <- P42/SOT1; common GND.
 MCU supply is 5 V. Check FTDI signal levels/input tolerance before connection;
 an adapter's 5 V power pin does not imply 5 V UART signals. No RS-232 levels.
@@ -558,8 +559,11 @@ No flash program/erase operations or protection bypass are implemented.
 """,
     )
     parser.add_argument("-p", "--port", help="serial port, e.g. /dev/ttyUSB0 or COM3; required for UART")
-    parser.add_argument("-b", "--baud", type=positive_integer, default=DEFAULT_BAUD,
-                        help="UART baud rate (default: %(default)s), 8N1")
+    parser.add_argument("--crystal", type=float,
+                        choices=tuple(CRYSTAL_BAUD), default=DEFAULT_CRYSTAL,
+                        help="crystal in MHz (default: %(default)s); determines default baud")
+    parser.add_argument("-b", "--baud", type=positive_integer,
+                        help="override UART baud, 8N1 (default: selected from crystal frequency)")
     parser.add_argument("-o", "--output", type=Path, default=Path("mb90f497g_flash.bin"),
                         help="raw dump file (default: %(default)s)")
     parser.add_argument("--range", dest="ranges", action="append", type=parse_flash_range,
@@ -568,7 +572,7 @@ No flash program/erase operations or protection bypass are implemented.
     parser.add_argument("--passes", type=int, choices=(1, 2, 3), default=2,
                         help="read passes to compare (default: %(default)s)")
     parser.add_argument("--artifacts", type=Path,
-                        help="also save loader.bin here (default: build only with --build-only)")
+                        help="also save mb90f497g_loader.bin here (default: build only with --build-only)")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--build-only", action="store_true", help="generate loader without opening UART")
     action.add_argument("--probe", action="store_true", help="only check BiROM 18->11; no RAM upload")
@@ -594,6 +598,8 @@ No flash program/erase operations or protection bypass are implemented.
     parser.add_argument("--progress-bytes", type=positive_integer, default=4096,
                         help="minimum received bytes between dump progress updates (default: %(default)s)")
     args = parser.parse_args(argv)
+    if args.baud is None:
+        args.baud = CRYSTAL_BAUD[args.crystal]
     if not (args.build_only or args.list_ports) and not args.port:
         parser.error("--port is required unless --build-only or --list-ports is used")
     if args.build_only and args.artifacts is None:
@@ -622,7 +628,7 @@ def validate_output_paths(args: argparse.Namespace) -> None:
             raise FileExistsError(f"RX trace file already exists: {args.rx_trace}")
         outputs.append(args.rx_trace)
     if args.artifacts is not None:
-        outputs.append(args.artifacts / "loader.bin")
+        outputs.append(args.artifacts / LOADER_FILENAME)
     resolved = [path.resolve() for path in outputs]
     if len(set(resolved)) != len(resolved):
         raise ValueError("dump, RX trace and loader artifact paths must be different")

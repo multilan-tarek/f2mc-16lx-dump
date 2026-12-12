@@ -4,7 +4,6 @@
 ; RP=0: RW0 pointer, RW1 count, RW2 sum16, R6 passes, R7 byte.
 ; Bank FF contains BiROM; FMCS bit 3 selects the flash alias in FE.
 ; Flash WE remains zero. No stack or interrupts are used.
-; Experimental: not verified on physical hardware.
 
         org 0x0190
 
