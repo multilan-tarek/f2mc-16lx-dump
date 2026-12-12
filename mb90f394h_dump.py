@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: AGPL-3.0-only
 """Read MB90F394H flash via UART0 BiROM and save a raw binary dump."""
 
 from __future__ import annotations
